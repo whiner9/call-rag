@@ -248,8 +248,11 @@
           meta.className = "meta";
           const bits = [
             m.erp_doc_ref && "Док: " + m.erp_doc_ref,
+            m.caller && "Кто звонил: " + m.caller,
+            m.callee && "Кому: " + m.callee,
             m.manager && "Менеджер: " + m.manager,
             m.direction && "Направление: " + m.direction,
+            (m.duration_sec != null && m.duration_sec > 0) && ("Длительность: " + m.duration_sec + " с"),
             m.chunk_index != null && m.chunk_index >= 0 && "Чанк #" + m.chunk_index,
           ].filter(Boolean);
           meta.textContent = bits.join(" · ");

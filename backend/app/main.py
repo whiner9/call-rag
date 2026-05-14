@@ -19,7 +19,12 @@ from qdrant_client.models import Distance, PointStruct, VectorParams, Filter, Fi
 from sentence_transformers import SentenceTransformer
 from faster_whisper import WhisperModel
 
-from app.tools_calls import get_last_call_tool, tool_get_last_call
+from app.tools_calls import (
+    CALL_TOOLS,
+    parse_tool_arguments,
+    run_call_tool,
+    tool_results_to_rag_match_dicts,
+)
 
 app = FastAPI(title="1C Call RAG API", version="1.0.0")
 logger = logging.getLogger(__name__)
@@ -105,6 +110,18 @@ class CallStatusResponse(BaseModel):
     status: str
     call_id: str
     erp_doc_ref: Optional[str] = ""
+    call_datetime: Optional[str] = None
+    caller: Optional[str] = ""
+    callee: Optional[str] = ""
+    direction: Optional[str] = ""
+    duration_sec: Optional[int] = 0
+    client: Optional[str] = ""
+    client_ref: Optional[str] = ""
+    manager: Optional[str] = ""
+    employee_name: Optional[str] = ""
+    employee_internal: Optional[str] = ""
+    call_type: Optional[str] = ""
+    source: Optional[str] = ""
     transcript: Optional[str] = ""
     summary: Optional[str] = ""
     chunks_indexed: int = 0
@@ -222,6 +239,50 @@ def set_job(call_id: str, payload: Dict[str, Any]):
 def get_job(call_id: str) -> Dict[str, Any]:
     with jobs_lock:
         return jobs_store.get(call_id, {}).copy()
+
+
+def import_meta_dict(req: ImportCallRequest) -> Dict[str, Any]:
+    """Поля 1С для статуса звонка (in-memory и согласованность с Qdrant)."""
+    return {
+        "call_datetime": req.call_datetime,
+        "caller": req.caller or "",
+        "callee": req.callee or "",
+        "direction": req.direction or "",
+        "duration_sec": req.duration_sec or 0,
+        "client": req.client or "",
+        "client_ref": req.client_ref or "",
+        "manager": req.manager or "",
+        "employee_name": req.employee_name or "",
+        "employee_internal": req.employee_internal or "",
+        "source": req.source or "1c",
+        "call_type": req.call_type or "",
+    }
+
+
+def call_status_response_from_job(job: Dict[str, Any], fallback_call_id: str) -> CallStatusResponse:
+    cid = job.get("call_id") or fallback_call_id
+    return CallStatusResponse(
+        status=str(job.get("status", "unknown")),
+        call_id=str(cid),
+        erp_doc_ref=job.get("erp_doc_ref") or "",
+        call_datetime=job.get("call_datetime"),
+        caller=job.get("caller") or "",
+        callee=job.get("callee") or "",
+        direction=job.get("direction") or "",
+        duration_sec=int(job.get("duration_sec") or 0),
+        client=job.get("client") or "",
+        client_ref=job.get("client_ref") or "",
+        manager=job.get("manager") or "",
+        employee_name=job.get("employee_name") or "",
+        employee_internal=job.get("employee_internal") or "",
+        call_type=job.get("call_type") or "",
+        source=job.get("source") or "",
+        transcript=job.get("transcript", "") or "",
+        summary=job.get("summary", "") or "",
+        chunks_indexed=int(job.get("chunks_indexed") or 0),
+        audio_url=job.get("audio_url") or "",
+        error=job.get("error"),
+    )
 
 
 def download_audio(audio_url: str) -> bytes:
@@ -433,6 +494,22 @@ def deterministic_point_id(call_id: str, chunk_index: int, text: str) -> str:
     return str(uuid.UUID(hashlib.md5(raw.encode("utf-8")).hexdigest()))
 
 
+def chunk_text_for_embedding(chunk: str, req: ImportCallRequest) -> str:
+    """Метаданные 1С перед текстом чанка — вектор отражает caller/callee/направление/длительность и т.д."""
+    meta_lines = [
+        f"caller:{req.caller or ''}",
+        f"callee:{req.callee or ''}",
+        f"direction:{req.direction or ''}",
+        f"duration_sec:{req.duration_sec or 0}",
+        f"client:{req.client or ''}",
+        f"employee:{req.employee_name or ''}",
+        f"manager:{req.manager or ''}",
+        f"call_datetime:{req.call_datetime or ''}",
+        f"call_type:{req.call_type or ''}",
+    ]
+    return "\n".join(meta_lines) + "\n\n" + (chunk or "")
+
+
 def index_call_chunks(
     req: ImportCallRequest,
     transcript: str,
@@ -446,7 +523,8 @@ def index_call_chunks(
     if not chunks:
         return 0
 
-    vectors = embed_texts(chunks)
+    embed_inputs = [chunk_text_for_embedding(c, req) for c in chunks]
+    vectors = embed_texts(embed_inputs)
     points: List[PointStruct] = []
 
     normalized_call_id = normalize_call_id(req.call_id)
@@ -585,6 +663,10 @@ def answer_question(question: str, matches: List[Dict[str, Any]]) -> str:
             f"[Фрагмент {i}]\n"
             f"call_id: {m.get('call_id', '')}\n"
             f"erp_doc_ref: {m.get('erp_doc_ref', '')}\n"
+            f"caller: {m.get('caller', '')}\n"
+            f"callee: {m.get('callee', '')}\n"
+            f"direction: {m.get('direction', '')}\n"
+            f"duration_sec: {m.get('duration_sec', 0)}\n"
             f"text: {m.get('text', '')}\n"
             f"summary: {m.get('summary', '')}\n"
             f"manager: {m.get('manager', '')}\n"
@@ -640,6 +722,7 @@ def process_audio_import(req: ImportCallRequest):
             "chunks_indexed": 0,
             "error": None,
             "updated_at": now_iso(),
+            **import_meta_dict(req),
         })
         _persist_call_status(req, "processing", "", "", 0, None)
 
@@ -669,6 +752,7 @@ def process_audio_import(req: ImportCallRequest):
             "chunks_indexed": chunks_count,
             "error": None,
             "updated_at": now_iso(),
+            **import_meta_dict(req),
         })
         _persist_call_status(req, "done", final_transcript, summary, chunks_count, None)
 
@@ -683,6 +767,7 @@ def process_audio_import(req: ImportCallRequest):
             "chunks_indexed": 0,
             "error": str(e),
             "updated_at": now_iso(),
+            **import_meta_dict(req),
         })
         _persist_call_status(req, "error", "", "", 0, str(e))
 
@@ -729,6 +814,7 @@ def import_call(req: ImportCallRequest, background_tasks: BackgroundTasks):
         "chunks_indexed": 0,
         "error": None,
         "updated_at": now_iso(),
+        **import_meta_dict(req),
     })
 
     background_tasks.add_task(process_audio_import, req)
@@ -785,116 +871,101 @@ def get_call_status(call_id: str):
             "summary": payload.get("summary", ""),
             "chunks_indexed": payload.get("chunks_indexed", 0),
             "error": payload.get("error"),
+            "call_datetime": payload.get("call_datetime"),
+            "caller": payload.get("caller", ""),
+            "callee": payload.get("callee", ""),
+            "direction": payload.get("direction", ""),
+            "duration_sec": payload.get("duration_sec", 0),
+            "client": payload.get("client", ""),
+            "client_ref": payload.get("client_ref", ""),
+            "manager": payload.get("manager", ""),
+            "employee_name": payload.get("employee_name", ""),
+            "employee_internal": payload.get("employee_internal", ""),
+            "source": payload.get("source", ""),
+            "call_type": payload.get("call_type", ""),
         }
 
-    return CallStatusResponse(
-        status=job.get("status", "unknown"),
-        call_id=job.get("call_id", normalized_call_id),
-        erp_doc_ref=job.get("erp_doc_ref", ""),
-        transcript=job.get("transcript", ""),
-        summary=job.get("summary", ""),
-        chunks_indexed=job.get("chunks_indexed", 0),
-        audio_url=job.get("audio_url", ""),
-        error=job.get("error"),
-    )
+    return call_status_response_from_job(job, normalized_call_id)
 
 
 @app.post("/rag/ask", response_model=RagAskResponse)
 def rag_ask(req: RagAskRequest):
     """
-    /rag/ask сначала даёт LLM возможность вызвать tool get_last_call.
-    Если tool не вызван, используется старый RAG (retrieve_matches + answer_question).
+    Сначала LLM может вызвать инструменты по структурированным запросам к Qdrant.
+    Если инструменты не нужны — ответ по RAG (эмбеддинги по чанкам).
     """
     if openai_client is None:
         raise HTTPException(status_code=500, detail="LLM client is not initialized")
 
     llm = openai_client
-    tools = [get_last_call_tool]
 
-    # 1. Первый проход: LLM решает, нужен ли tool
+    tool_system = (
+        "Ты маршрутизатор запросов к базе телефонных звонков 1С. Доступны функции (tools):\n"
+        "- get_last_call — последний по дате; client/manager — подстрока; employee — подстрока в сотруднике или caller (для «последний звонок Иванова»).\n"
+        "- search_calls_semantic — смысловой поиск; для новых индексов вектор учитывает caller/callee/направление/длительность и др.\n"
+        "- search_calls_by_keywords — все слова как подстроки в метаданных (caller/callee/направление/длительность и др.) или в тексте/summary.\n"
+        "- count_calls_on_date — сколько звонков за день; параметр date формата YYYY-MM-DD.\n"
+        "- list_calls_by_client / list_calls_by_employee / list_calls_by_manager — списки по подстроке.\n"
+        "- list_calls_by_caller / list_calls_by_callee / list_calls_by_direction — списки по звонящему, получателю, направлению.\n"
+        "- get_call_details — карточка и начало расшифровки по call_id.\n\n"
+        "Вызывай инструменты, если пользователю нужны списки, числа, последний звонок, поиск по полям или "
+        "явный смысловой/ключевой поиск по каталогу звонков.\n"
+        "НЕ вызывай инструменты, если достаточно свободного ответа по содержанию разговоров в стиле «что говорили про…», "
+        "«в чём суть…» без явного требования списка, даты, количества или call_id — тогда ответь одним коротким "
+        "текстом без tool_calls (система сама подставит RAG по чанкам).\n"
+        "Можно вызвать несколько инструментов в одном ответе, если вопрос это требует."
+    )
+
     first = llm.chat.completions.create(
         model=LLM_CHAT_MODEL,
         temperature=0,
-        tools=tools,
+        tools=CALL_TOOLS,
         tool_choice="auto",
         messages=[
-            {
-                "role": "system",
-                "content": (
-                    "Ты помощник по телефонным звонкам. "
-                    "Если вопрос про последний звонок (слова 'последний звонок', "
-                    "'по последнему звонку', 'last call' и т.п.), "
-                    "используй инструмент get_last_call. "
-                    "Во всех остальных случаях отвечай на основе текста звонков (RAG)."
-                ),
-            },
+            {"role": "system", "content": tool_system},
             {"role": "user", "content": req.question},
         ],
     )
 
     message = first.choices[0].message
 
-    # 2. Если LLM вызвала tool get_last_call
     if message.tool_calls:
-        call = message.tool_calls[0]
-        name = call.function.name
-        arguments = json.loads(call.function.arguments or "{}")
-
-        tool_result: Dict[str, Any] = {}
-        if name == "get_last_call":
-            tool_result = tool_get_last_call(
+        tool_messages: List[Dict[str, Any]] = []
+        matches: List[Dict[str, Any]] = []
+        for call in message.tool_calls:
+            name = call.function.name
+            arguments = parse_tool_arguments(call)
+            tool_result = run_call_tool(
+                name,
+                arguments,
                 qdrant_client=qdrant_client,
                 collection_name=QDRANT_COLLECTION,
-                client=arguments.get("client"),
-                manager=arguments.get("manager"),
+                embed_texts_fn=embed_texts,
             )
-
-        # matches для 1С по результату tool
-        matches: List[Dict[str, Any]] = []
-        if tool_result:
-            matches.append({
-                "call_id": tool_result.get("call_id", ""),
-                "erp_doc_ref": tool_result.get("erp_doc_ref", ""),
-                "chunk_index": -1,
-                "text": tool_result.get("transcript", ""),
-                "summary": tool_result.get("summary", ""),
-                "call_datetime": tool_result.get("call_datetime", ""),
-                "caller": "",
-                "callee": "",
-                "direction": tool_result.get("direction", ""),
-                "duration_sec": tool_result.get("duration_sec", 0),
-                "manager": tool_result.get("manager", ""),
-                "client": tool_result.get("client", ""),
-                "client_ref": tool_result.get("client_ref", ""),
-                "employee_name": tool_result.get("employee_name", ""),
-                "employee_internal": tool_result.get("employee_internal", ""),
-                "audio_url": tool_result.get("audio_url", ""),
-                "source": "1c",
-                "call_type": tool_result.get("call_type", ""),
-            })
-
-        # 3. Второй проход: финальный ответ с учётом tool‑данных
-        second = llm.chat.completions.create(
-            model=LLM_CHAT_MODEL,
-            temperature=0.2,
-            tools=tools,
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "Ты помощник по анализу телефонных звонков. "
-                        "Используй данные из tool‑ответа, чтобы кратко ответить пользователю "
-                        "по последнему звонку. Отвечай по-русски, 2–4 предложения."
-                    ),
-                },
-                {"role": "user", "content": req.question},
-                message,
+            matches.extend(tool_results_to_rag_match_dicts(name, tool_result))
+            tool_messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": call.id,
                     "name": name,
                     "content": json.dumps(tool_result, ensure_ascii=False),
+                }
+            )
+
+        second = llm.chat.completions.create(
+            model=LLM_CHAT_MODEL,
+            temperature=0.2,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Ты помощник по данным звонков. Используй только JSON-результаты инструментов. "
+                        "Отвечай по-русски, кратко и по делу. Если инструмент вернул ошибку или пусто, так и скажи."
+                    ),
                 },
+                {"role": "user", "content": req.question},
+                message,
+                *tool_messages,
             ],
         )
 
@@ -905,7 +976,7 @@ def rag_ask(req: RagAskRequest):
             matches=[RagMatch(**m) for m in matches],
         )
 
-    # 4. Если tools не вызывались – обычный RAG
+    # Если tools не вызывались – обычный RAG
     matches = retrieve_matches(req.question, req.top_k, req.call_id)
     answer = answer_question(req.question, matches)
 
