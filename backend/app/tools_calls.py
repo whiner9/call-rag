@@ -28,18 +28,17 @@ get_last_call_tool = {
     },
 }
 
+
 def tool_get_last_call(
     *,
     qdrant_client,
     collection_name: str,
-    embed_texts_fn,
     client: Optional[str] = None,
     manager: Optional[str] = None,
 ) -> Dict[str, Any]:
     data = get_last_call(
         client=qdrant_client,
         collection_name=collection_name,
-        embed_texts_fn=embed_texts_fn,
         client_filter=client,
         manager_filter=manager,
     )

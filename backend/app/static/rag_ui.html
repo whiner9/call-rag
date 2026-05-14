@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Запросы к RAG — звонки 1С</title>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --surface: #1a2332;
+      --border: #2d3a4d;
+      --text: #e6edf3;
+      --muted: #8b9cb3;
+      --accent: #3d8bfd;
+      --accent-hover: #5ba3ff;
+      --danger: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap {
+      max-width: 52rem;
+      margin: 0 auto;
+      padding: 1.5rem 1.25rem 3rem;
+    }
+    h1 {
+      font-size: 1.35rem;
+      font-weight: 600;
+      margin: 0 0 0.25rem;
+      letter-spacing: -0.02em;
+    }
+    .sub {
+      color: var(--muted);
+      font-size: 0.9rem;
+      margin-bottom: 1.5rem;
+    }
+    .sub a { color: var(--accent); }
+    label {
+      display: block;
+      font-size: 0.8rem;
+      font-weight: 500;
+      color: var(--muted);
+      margin-bottom: 0.35rem;
+    }
+    textarea, input[type="text"], input[type="number"] {
+      width: 100%;
+      padding: 0.65rem 0.75rem;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 0.95rem;
+      font-family: inherit;
+    }
+    textarea {
+      min-height: 7rem;
+      resize: vertical;
+    }
+    textarea:focus, input:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(61, 139, 253, 0.25);
+    }
+    .row {
+      display: grid;
+      gap: 1rem;
+      margin-top: 1rem;
+    }
+    @media (min-width: 540px) {
+      .row.cols-2 { grid-template-columns: 1fr 1fr; }
+    }
+    button {
+      margin-top: 1.25rem;
+      padding: 0.65rem 1.25rem;
+      font-size: 0.95rem;
+      font-weight: 600;
+      color: #fff;
+      background: var(--accent);
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    button:hover:not(:disabled) { background: var(--accent-hover); }
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    .err {
+      margin-top: 1rem;
+      padding: 0.75rem 1rem;
+      border-radius: 8px;
+      background: rgba(248, 81, 73, 0.12);
+      border: 1px solid rgba(248, 81, 73, 0.35);
+      color: #ffb4b0;
+      font-size: 0.9rem;
+      white-space: pre-wrap;
+    }
+    .out {
+      margin-top: 2rem;
+      padding-top: 1.5rem;
+      border-top: 1px solid var(--border);
+    }
+    .out h2 {
+      font-size: 1rem;
+      font-weight: 600;
+      margin: 0 0 0.75rem;
+    }
+    .answer {
+      padding: 1rem 1.1rem;
+      border-radius: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      white-space: pre-wrap;
+    }
+    details.match {
+      margin-top: 0.75rem;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      overflow: hidden;
+    }
+    details.match summary {
+      padding: 0.65rem 0.85rem;
+      cursor: pointer;
+      font-size: 0.85rem;
+      color: var(--muted);
+      user-select: none;
+    }
+    details.match summary:hover { color: var(--text); }
+    .match-body {
+      padding: 0 0.85rem 0.85rem;
+      font-size: 0.85rem;
+      border-top: 1px solid var(--border);
+    }
+    .meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem 0.75rem;
+      margin: 0.5rem 0;
+      color: var(--muted);
+    }
+    .chunk {
+      margin-top: 0.5rem;
+      color: var(--text);
+      white-space: pre-wrap;
+      max-height: 14rem;
+      overflow: auto;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Поиск по расшифровкам звонков</h1>
+    <p class="sub">Запросы к <code>/rag/ask</code> · <a href="/docs">OpenAPI</a></p>
+
+    <form id="f">
+      <label for="q">Вопрос</label>
+      <textarea id="q" name="question" required placeholder="Например: о чём договорились по отчёту?"></textarea>
+
+      <div class="row cols-2">
+        <div>
+          <label for="cid">Фильтр call_id (необязательно)</label>
+          <input type="text" id="cid" name="call_id" placeholder="ID звонка из 1С" autocomplete="off" />
+        </div>
+        <div>
+          <label for="k">Число фрагментов (top_k)</label>
+          <input type="number" id="k" name="top_k" min="1" max="10" value="3" />
+        </div>
+      </div>
+
+      <button type="submit" id="btn">Отправить</button>
+    </form>
+
+    <div id="err" class="err" hidden></div>
+
+    <div id="out" class="out" hidden>
+      <h2>Ответ</h2>
+      <div id="answer" class="answer"></div>
+      <h2 style="margin-top:1.25rem">Источники</h2>
+      <div id="matches"></div>
+    </div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const form = $("f");
+    const err = $("err");
+    const out = $("out");
+    const answer = $("answer");
+    const matches = $("matches");
+    const btn = $("btn");
+
+    function showError(msg) {
+      err.textContent = msg;
+      err.hidden = !msg;
+    }
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      showError("");
+      out.hidden = true;
+      btn.disabled = true;
+
+      const question = $("q").value.trim();
+      const callId = $("cid").value.trim();
+      const topK = Math.min(10, Math.max(1, parseInt($("k").value, 10) || 3));
+
+      const body = { question, top_k: topK };
+      if (callId) body.call_id = callId;
+
+      try {
+        const res = await fetch("/rag/ask", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const detail = data.detail;
+          const msg = typeof detail === "string"
+            ? detail
+            : Array.isArray(detail)
+              ? detail.map((d) => d.msg || JSON.stringify(d)).join("\n")
+              : JSON.stringify(data);
+          throw new Error(msg || "Ошибка " + res.status);
+        }
+
+        answer.textContent = data.answer || "";
+        matches.innerHTML = "";
+        (data.matches || []).forEach((m, i) => {
+          const d = document.createElement("details");
+          d.className = "match";
+          d.open = i === 0;
+          const title = [m.call_id, m.client, m.call_datetime].filter(Boolean).join(" · ") || "Фрагмент " + (i + 1);
+          const sum = document.createElement("summary");
+          sum.textContent = title;
+          d.appendChild(sum);
+          const div = document.createElement("div");
+          div.className = "match-body";
+          const meta = document.createElement("div");
+          meta.className = "meta";
+          const bits = [
+            m.erp_doc_ref && "Док: " + m.erp_doc_ref,
+            m.manager && "Менеджер: " + m.manager,
+            m.direction && "Направление: " + m.direction,
+            m.chunk_index != null && m.chunk_index >= 0 && "Чанк #" + m.chunk_index,
+          ].filter(Boolean);
+          meta.textContent = bits.join(" · ");
+          div.appendChild(meta);
+          if (m.summary) {
+            const s = document.createElement("div");
+            s.style.color = "var(--muted)";
+            s.style.fontSize = "0.8rem";
+            s.textContent = "Summary: " + m.summary;
+            div.appendChild(s);
+          }
+          const chunk = document.createElement("div");
+          chunk.className = "chunk";
+          chunk.textContent = m.text || "";
+          div.appendChild(chunk);
+          d.appendChild(div);
+          matches.appendChild(d);
+        });
+        out.hidden = false;
+      } catch (x) {
+        showError(x.message || String(x));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

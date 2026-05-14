@@ -1,14 +1,17 @@
 import hashlib
+import logging
 import os
 import tempfile
 import threading
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 import json
 import requests
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi.responses import HTMLResponse, RedirectResponse
 from openai import OpenAI
 from pydantic import BaseModel, Field
 from qdrant_client import QdrantClient
@@ -19,6 +22,9 @@ from faster_whisper import WhisperModel
 from app.tools_calls import get_last_call_tool, tool_get_last_call
 
 app = FastAPI(title="1C Call RAG API", version="1.0.0")
+logger = logging.getLogger(__name__)
+
+_UI_HTML_PATH = Path(__file__).resolve().parent / "static" / "rag_ui.html"
 
 
 # =========================
@@ -60,6 +66,9 @@ whisper_model: Optional[WhisperModel] = None
 qdrant_client: Optional[QdrantClient] = None
 openai_client: Optional[OpenAI] = None
 
+_zero_embedding: Optional[List[float]] = None
+_zero_embedding_lock = threading.Lock()
+
 
 # =========================
 # Pydantic models
@@ -82,6 +91,7 @@ class ImportCallRequest(BaseModel):
     employee_name: Optional[str] = Field(default="", description="ФИО нашего сотрудника (по ТелефоннойКниге)")
     employee_internal: Optional[str] = Field(default="", description="Внутренний номер сотрудника (ПТ20.Сотрудники)")
 
+    call_type: Optional[str] = Field(default="", description="Тип/категория звонка из 1С (если есть)")
     source: Optional[str] = Field(default="1c", description="Источник")
 
 
@@ -126,6 +136,7 @@ class RagMatch(BaseModel):
     employee_internal: Optional[str] = ""
     audio_url: Optional[str] = ""
     source: Optional[str] = ""
+    call_type: Optional[str] = ""
 
 
 class RagAskResponse(BaseModel):
@@ -153,6 +164,7 @@ def startup_event():
     qdrant_client = QdrantClient(url=QDRANT_URL)
     openai_client = OpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY)
     ensure_collection()
+    get_zero_embedding()
 
 
 # =========================
@@ -407,6 +419,15 @@ def embed_texts(texts: List[str]) -> List[List[float]]:
     return [v.tolist() for v in vectors]
 
 
+def get_zero_embedding() -> List[float]:
+    """Кэш пустого вектора для статус-точек и фильтрованных запросов (без повторного encode)."""
+    global _zero_embedding
+    with _zero_embedding_lock:
+        if _zero_embedding is None:
+            _zero_embedding = embed_texts([""])[0]
+        return _zero_embedding
+
+
 def deterministic_point_id(call_id: str, chunk_index: int, text: str) -> str:
     raw = f"{call_id}::{chunk_index}::{text}"
     return str(uuid.UUID(hashlib.md5(raw.encode("utf-8")).hexdigest()))
@@ -449,6 +470,7 @@ def index_call_chunks(
             "employee_internal": req.employee_internal or "",
             "audio_url": req.audio_url or "",
             "source": req.source or "1c",
+            "call_type": req.call_type or "",
         }
         points.append(
             PointStruct(
@@ -487,16 +509,20 @@ def index_call_status_in_qdrant(
         "call_datetime": req.call_datetime,
         "caller": req.caller or "",
         "callee": req.callee or "",
+        "direction": req.direction or "",
         "duration_sec": req.duration_sec or 0,
         "manager": req.manager or "",
         "client": req.client or "",
+        "client_ref": req.client_ref or "",
+        "employee_name": req.employee_name or "",
+        "employee_internal": req.employee_internal or "",
         "audio_url": req.audio_url or "",
         "source": req.source or "1c",
         "call_type": req.call_type or "",
         "updated_at": now_iso(),
     }
 
-    zero_vector = embed_texts([""])[0]
+    zero_vector = get_zero_embedding()
 
     point = PointStruct(
         id=deterministic_point_id(normalized_call_id, -1, "status"),
@@ -585,33 +611,20 @@ def answer_question(question: str, matches: List[Dict[str, Any]]) -> str:
     )
     return resp.choices[0].message.content.strip()
 
-def summarize_long_transcript(transcript: str, call_type: str) -> str:
-    chunks = chunk_text(transcript, chunk_size=1200, overlap=200)
-    client = openai_client
-    partial_summaries = []
 
-    for chunk in chunks:
-        partial = summarize_text(chunk, call_type)
-        partial_summaries.append(partial)
+def _persist_call_status(
+    req: ImportCallRequest,
+    status: str,
+    transcript: str,
+    summary: str,
+    chunks_indexed: int,
+    error: Optional[str],
+) -> None:
+    try:
+        index_call_status_in_qdrant(req, status, transcript, summary, chunks_indexed, error)
+    except Exception as e:
+        logger.warning("Не удалось записать статус звонка в Qdrant: %s", e)
 
-    # Теперь просим модель сделать финальное summary по списку частичных
-    joined = "\n\n---\n\n".join(partial_summaries)
-
-    prompt = (
-        "Ниже приведены краткие саммари разных частей одного телефонного звонка.\n"
-        "Объедини их в одно целостное summary по тем же правилам, без повторов.\n\n"
-        f"{joined}"
-    )
-
-    resp = client.chat.completions.create(
-        model=LLM_CHAT_MODEL,
-        temperature=0.2,
-        messages=[
-            {"role": "system", "content": "Ты делаешь итоговое краткое summary звонка по частиным пересказам."},
-            {"role": "user", "content": prompt},
-        ],
-    )
-    return resp.choices[0].message.content.strip()
 
 def process_audio_import(req: ImportCallRequest):
     normalized_call_id = normalize_call_id(req.call_id)
@@ -628,6 +641,7 @@ def process_audio_import(req: ImportCallRequest):
             "error": None,
             "updated_at": now_iso(),
         })
+        _persist_call_status(req, "processing", "", "", 0, None)
 
         audio_bytes = download_audio(req.audio_url)
         raw_transcript = transcribe_audio(audio_bytes, req.audio_url)
@@ -644,17 +658,19 @@ def process_audio_import(req: ImportCallRequest):
             summary,
         )
 
+        final_transcript = normalized_transcript or raw_transcript
         set_job(normalized_call_id, {
             "status": "done",
             "call_id": normalized_call_id,
             "erp_doc_ref": req.erp_doc_ref or "",
             "audio_url": req.audio_url,
-            "transcript": normalized_transcript or raw_transcript,
+            "transcript": final_transcript,
             "summary": summary,
             "chunks_indexed": chunks_count,
             "error": None,
             "updated_at": now_iso(),
         })
+        _persist_call_status(req, "done", final_transcript, summary, chunks_count, None)
 
     except Exception as e:
         set_job(normalized_call_id, {
@@ -667,11 +683,24 @@ def process_audio_import(req: ImportCallRequest):
             "chunks_indexed": 0,
             "error": str(e),
             "updated_at": now_iso(),
-        })# =========================
+        })
+        _persist_call_status(req, "error", "", "", 0, str(e))
 
 
 # API
 # =========================
+
+@app.get("/", include_in_schema=False)
+def root_to_ui():
+    return RedirectResponse(url="/ui", status_code=302)
+
+
+@app.get("/ui", response_class=HTMLResponse, include_in_schema=False)
+def rag_ui_page():
+    if not _UI_HTML_PATH.is_file():
+        raise HTTPException(status_code=500, detail="Файл интерфейса не найден")
+    return HTMLResponse(_UI_HTML_PATH.read_text(encoding="utf-8"))
+
 
 @app.get("/health", response_model=HealthResponse)
 def health():
@@ -724,7 +753,7 @@ def get_call_status(call_id: str):
     if not job:
         result = client.query_points(
             collection_name=QDRANT_COLLECTION,
-            query=embed_texts([""])[0],
+            query=get_zero_embedding(),
             limit=1,
             with_payload=True,
             query_filter=Filter(
@@ -816,7 +845,6 @@ def rag_ask(req: RagAskRequest):
             tool_result = tool_get_last_call(
                 qdrant_client=qdrant_client,
                 collection_name=QDRANT_COLLECTION,
-                embed_texts_fn=embed_texts,
                 client=arguments.get("client"),
                 manager=arguments.get("manager"),
             )
@@ -826,7 +854,7 @@ def rag_ask(req: RagAskRequest):
         if tool_result:
             matches.append({
                 "call_id": tool_result.get("call_id", ""),
-                "erp_doc_ref": "",
+                "erp_doc_ref": tool_result.get("erp_doc_ref", ""),
                 "chunk_index": -1,
                 "text": tool_result.get("transcript", ""),
                 "summary": tool_result.get("summary", ""),
@@ -837,11 +865,12 @@ def rag_ask(req: RagAskRequest):
                 "duration_sec": tool_result.get("duration_sec", 0),
                 "manager": tool_result.get("manager", ""),
                 "client": tool_result.get("client", ""),
-                "client_ref": "",
+                "client_ref": tool_result.get("client_ref", ""),
                 "employee_name": tool_result.get("employee_name", ""),
-                "employee_internal": "",
+                "employee_internal": tool_result.get("employee_internal", ""),
                 "audio_url": tool_result.get("audio_url", ""),
                 "source": "1c",
+                "call_type": tool_result.get("call_type", ""),
             })
 
         # 3. Второй проход: финальный ответ с учётом tool‑данных
@@ -867,7 +896,7 @@ def rag_ask(req: RagAskRequest):
                     "content": json.dumps(tool_result, ensure_ascii=False),
                 },
             ],
-    )
+        )
 
         answer_text = second.choices[0].message.content.strip()
 
