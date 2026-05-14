@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+requests
+openai
+qdrant-client
+sentence-transformers
+faster-whisper
+transformers
+accelerate
+sentencepiece

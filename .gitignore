@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+qdrant_storage/
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.venv/
+venv/
+ENV/
+.idea/
+.vscode/
+*.log
